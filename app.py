@@ -1313,6 +1313,7 @@ WEEKDAY_NAMES = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 # by circular distance in days (same day, next day, two days apart).
 BALANCE_NEARNESS_PENALTY = {0: 6.0, 1: 3.0, 2: 1.0}
 BALANCE_MOVE_COST = 0.5   # each show moved must buy at least this much improvement
+BALANCE_PROFILE_FETCH_CAP = 10   # uncached TVDB runtime lookups per balance run
 
 
 def _circ_dist(a, b):
@@ -1364,17 +1365,57 @@ def plan_week_balance(shows=None):
     start_pos = {i: list(days_of[i]) for i in ids}    # where everything started, for the explanations
     sims = {(i, j): sim(i, j) for i in ids for j in ids if i != j}
 
+    # Viewing time per drop: average episode runtime x episodes per drop, so
+    # two 40-minute shows weigh more than two 20-minute ones. Unknown runtimes
+    # use the median of the known ones. The balancing itself works in units of
+    # the average show (weight 1.0), which keeps it on the same scale as the
+    # similarity penalties, and makes equal-length shows behave as a plain count.
+    runtime_of = {}
+    with closing(get_db()) as conn:
+        fetches = 0
+        for sh in active:
+            if not sh.get('tvdb_id'):
+                continue
+            try:
+                prof = get_profile_for_tvdb_id(conn, sh['tvdb_id'], allow_fetch=False)
+                if prof is None and fetches < BALANCE_PROFILE_FETCH_CAP:
+                    fetches += 1
+                    prof = get_profile_for_tvdb_id(conn, sh['tvdb_id'])
+            except Exception as e:
+                log.warning("Runtime unavailable for '%s' while balancing: %s", sh['show_name'], e)
+                continue
+            if prof and prof.get('runtime'):
+                runtime_of[sh['id']] = prof['runtime']
+    known = sorted(runtime_of.values())
+    fallback_runtime = known[len(known) // 2] if known else None
+    minutes = {}
+    for sh in active:
+        rt = runtime_of.get(sh['id']) or fallback_runtime or 1
+        minutes[sh['id']] = rt * max(1, int(sh.get('episodes_per_drop') or 1))
+    mean_minutes = sum(minutes.values()) / len(minutes) if minutes else 1
+    weight = {i: minutes[i] / mean_minutes for i in ids}
+    have_runtimes = fallback_runtime is not None
+
     W = BALANCE_NEARNESS_PENALTY
 
     def near_pen(d, j):
         """Penalty for sitting on day d next to show j wherever j drops."""
         return max(W.get(_circ_dist(d, dj), 0.0) for dj in pos[j])
 
-    load = [0] * 7
+    load = [0.0] * 7          # weighted viewing time per day, in average-show units
     for i in ids:
         for d in pos[i]:
-            load[d] += 1
-    before = list(load)
+            load[d] += weight[i]
+
+    def day_counts_and_minutes():
+        counts_, mins_ = [0] * 7, [0] * 7
+        for i in ids:
+            for d in pos[i]:
+                counts_[d] += 1
+                mins_[d] += minutes[i]
+        return counts_, mins_
+    before, before_min = day_counts_and_minutes()
+    before_load = list(load)
     mov_ids = sorted((sh['id'] for sh in movable), key=lambda i: name[i].lower())
     # A show that drops most days of the week is on every day, so no move can
     # get away from it: it must not count as a clashing neighbour (nor be
@@ -1387,8 +1428,8 @@ def plan_week_balance(shows=None):
     def relocate(m, b):
         """Move single-day show m to day b, keeping load and pen up to date."""
         a = pos[m][0]
-        load[a] -= 1
-        load[b] += 1
+        load[a] -= weight[m]
+        load[b] += weight[m]
         old = [near_pen(d, m) for d in range(7)]
         pos[m] = [b]
         new = [near_pen(d, m) for d in range(7)]
@@ -1403,7 +1444,8 @@ def plan_week_balance(shows=None):
             for b in range(7):
                 if b == a:
                     continue
-                delta = ((load[b] + 1) ** 2 - load[b] ** 2) + ((load[a] - 1) ** 2 - load[a] ** 2)
+                w = weight[i]
+                delta = ((load[b] + w) ** 2 - load[b] ** 2) + ((load[a] - w) ** 2 - load[a] ** 2)
                 delta += pen[i][b] - pen[i][a]
                 delta += BALANCE_MOVE_COST * ((b != orig[i]) - (a != orig[i]))
                 if delta < best_delta - 1e-9:
@@ -1415,7 +1457,11 @@ def plan_week_balance(shows=None):
                 if a == b:
                     continue
                 sij = sims[(i, j)]
-                delta = (pen[i][b] - pen[i][a] + pen[j][a] - pen[j][b]
+                # i leaves a for b while j goes the other way, so each day's
+                # load shifts by the difference in the two shows' weights.
+                shift = weight[j] - weight[i]
+                delta = (((load[a] + shift) ** 2 - load[a] ** 2) + ((load[b] - shift) ** 2 - load[b] ** 2)
+                         + pen[i][b] - pen[i][a] + pen[j][a] - pen[j][b]
                          + 2 * sij * (W.get(_circ_dist(a, b), 0.0) - W[0]))
                 delta += BALANCE_MOVE_COST * ((b != orig[i]) - (a != orig[i]) + (a != orig[j]) - (b != orig[j]))
                 if delta < best_delta - 1e-9:
@@ -1436,8 +1482,12 @@ def plan_week_balance(shows=None):
         if a == b:
             continue
         reasons = []
-        if before[a] >= before[b] + 2:
-            reasons.append(f"{WEEKDAY_NAMES[a]} had {before[a]} shows, {WEEKDAY_NAMES[b]} had {before[b]}")
+        if before_load[a] >= before_load[b] + 2 * weight[i] or before[a] >= before[b] + 2:
+            if have_runtimes:
+                reasons.append(f"{WEEKDAY_NAMES[a]} had {before[a]} shows (~{before_min[a]} min), "
+                               f"{WEEKDAY_NAMES[b]} had {before[b]} (~{before_min[b]} min)")
+            else:
+                reasons.append(f"{WEEKDAY_NAMES[a]} had {before[a]} shows, {WEEKDAY_NAMES[b]} had {before[b]}")
         # strongest similar show it used to sit close to
         was_near = lambda j: max(W.get(_circ_dist(a, dj), 0.0) for dj in start_pos[j])
         worst = max((j for j in similar[i] if was_near(j) > 0),
@@ -1447,7 +1497,10 @@ def plan_week_balance(shows=None):
             reasons.append(f"was {'on the same day as' if was_near(worst) >= W[0] else 'near'} {name[worst]} ({', '.join(shared)})")
         moves.append({'id': i, 'name': name[i], 'from': a, 'to': b,
                       'why': '; '.join(reasons) or 'evens out the week'})
-    return {'moves': moves, 'before': before, 'after': load, 'movable': len(movable)}
+    after, after_min = day_counts_and_minutes()
+    return {'moves': moves, 'before': before, 'after': after, 'movable': len(movable),
+            'before_minutes': before_min if have_runtimes else None,
+            'after_minutes': after_min if have_runtimes else None}
 
 
 @app.route('/api/balance-week', methods=['POST'])

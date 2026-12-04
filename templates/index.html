@@ -475,6 +475,11 @@ async function balanceWeek() {
             const name = document.createElement('span'); name.textContent = d;
             const nums = document.createElement('strong'); nums.textContent = plan.before[i] + ' → ' + plan.after[i];
             cell.append(name, nums);
+            if (plan.before_minutes) {
+                const mins = document.createElement('span');
+                mins.textContent = plan.before_minutes[i] + ' → ' + plan.after_minutes[i] + ' min';
+                cell.append(mins);
+            }
             load.append(cell);
         });
         const list = document.createElement('div');

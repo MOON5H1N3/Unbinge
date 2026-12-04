@@ -1024,6 +1024,30 @@ def test_balance_spreads_a_pile_up(harness, monkeypatch):
     assert all('Mon had 6' in m['why'] or m['why'] for m in plan['moves'])
 
 
+def test_balance_weighs_by_runtime_not_just_count(harness, monkeypatch):
+    # Every day has two shows, so a plain count sees a level week. But Monday
+    # holds two 60-minute shows and Tuesday two 20-minute ones, so Monday is
+    # three times the viewing time: one long show should swap with a short one.
+    runtimes = {}
+    spec = []
+    def add(name, day, rt):
+        runtimes[100 + len(spec)] = rt
+        spec.append((name, day, []))
+    add("Long Mon 1", 0, 60); add("Long Mon 2", 0, 60)
+    add("Short Tue 1", 1, 20); add("Short Tue 2", 1, 20)
+    for d in range(2, 7):
+        add(f"Long {d}", d, 60); add(f"Short {d}", d, 20)
+    _balance_setup(harness, monkeypatch, spec)
+    monkeypatch.setattr(unbinge, 'get_profile_for_tvdb_id',
+                        lambda conn, tid, allow_fetch=True: {'status': '', 'year': None, 'runtime': runtimes[tid], 'network': ''})
+    plan = unbinge.plan_week_balance()
+    assert plan['before'] == [2] * 7                      # counts alone see nothing to fix
+    assert plan['before_minutes'][:2] == [120, 40]
+    assert plan['moves'], "two long shows on one day should be spread out"
+    assert max(plan['after_minutes']) < max(plan['before_minutes']) == 120   # the heavy Monday is relieved
+    assert sum(plan['after_minutes']) == sum(plan['before_minutes'])         # nothing lost, only moved
+
+
 def test_balance_leaves_an_even_week_alone(harness, monkeypatch):
     _balance_setup(harness, monkeypatch, [(f"Show {d}", d, []) for d in range(7)])
     assert unbinge.plan_week_balance()['moves'] == []
