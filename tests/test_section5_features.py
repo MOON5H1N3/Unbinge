@@ -1502,7 +1502,7 @@ def test_quick_queue_rejects_unknown_shows(harness, client):
     assert client.post(f'/api/queue/{sid}/quick', data={}).status_code == 400
 
 
-def test_auto_queue_is_off_by_default_and_queues_when_enabled(harness, monkeypatch):
+def test_picking_follows_the_up_next_list_and_can_be_switched_off(harness, monkeypatch):
     harness.make_show_in_pool('Great Followup', [(1, 1)])
     genres = {'ANCHOR': ['crime'], 'Great Followup': ['crime']}
     _fake_tvdb(monkeypatch, genres)
@@ -1512,6 +1512,8 @@ def test_auto_queue_is_off_by_default_and_queues_when_enabled(harness, monkeypat
         conn.commit()
     sent = []
     monkeypatch.setattr(unbinge, 'send_notification', lambda event, message, **kw: sent.append((event, message)))
+    unbinge.add_to_up_next('Great Followup')
+    unbinge.set_setting('auto_queue_enabled', '0')
     assert unbinge.run_auto_queue() == [] and not unbinge.get_queue_for_show(sid)
     unbinge.set_setting('auto_queue_enabled', '1')
     done = unbinge.run_auto_queue()

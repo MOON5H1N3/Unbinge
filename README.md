@@ -28,7 +28,7 @@ If episodes reappear in the vault during cooldown, the show resumes instead of g
 - **Dashboard** of active, cooling-down and paused shows, with pause/resume, drip-now and bulk actions
 - **Schedule view** – a forward-looking agenda of upcoming drips, cooldowns and graduations
 - **Calendar feed** – subscribe at `/calendar.ics` or download it, so drops show up in your calendar app
-- **Show queue** – line up the next show to promote automatically when another finishes, or on a date
+- **Up Next** – one ranked list for all your shows. A week before a show ends, the highest entry that doesn't clash is lined up on the day with the least viewing time; swap or undo it, or start a show on a date instead. A clash means a third running show of one genre, or more than three quarters animated or live action. An ideas tab suggests shows from your pool that fill upcoming gaps
 - **Per-show controls** – preview the next drop, exclude episodes, manually match oddly named files
 - **History** with one-click **undo** of the last drip
 - **Dry-run mode** – watch what the scheduler *would* do without moving any files
@@ -37,7 +37,7 @@ If episodes reappear in the vault during cooldown, the show resumes instead of g
 - **Sonarr** integration to show real upcoming air dates
 - **Database backups** – on demand or automatic, with configurable retention
 - **Missed-run detection** with a one-click **catch up** that releases what you missed
-- **Weekly digest**, one-tap queue and opt-in auto-queue
+- **Weekly digest**
 - **Library health check** on the System page (gaps, duplicates, odd names)
 - **Pool filters and labels** – shortlist (favoured by suggestions), rewatchable, animation tag, with bulk actions
 - **Optional password login** with CSRF protection
