@@ -252,6 +252,8 @@ TVDB_GENRE_CACHE_TABLE = 'tvdb_genre_cache'
 SUGGESTION_FEEDBACK_TABLE = 'suggestion_feedback'
 TVDB_PROFILE_CACHE_TABLE = 'tvdb_profile_cache'
 WATCH_STATE_TABLE = 'watch_state'
+UP_NEXT_TABLE = 'up_next'
+UP_NEXT_SLOTS_TABLE = 'up_next_slots'
 TVDB_SERIES_CACHE_TABLE = 'tvdb_series_cache'
 TVDB_SERIES_CACHE_MAX_AGE_HOURS = 12
 
@@ -262,7 +264,7 @@ TVDB_SERIES_CACHE_MAX_AGE_HOURS = 12
 # graduates back to the pool, so nothing is lost - they just don't get a slot.
 SPECIALS_SEASON = 0
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 SCHEDULER_JOB_ID = 'daily_drip_check'
 DIGEST_JOB_ID = 'daily_digest'
@@ -528,7 +530,7 @@ def init_db():
         'notify_on_failure': '1',
         'notify_on_missed_run': '1',
         'cooldown_grace_days': '7',
-        'auto_queue_enabled': '0',
+        'auto_queue_enabled': '1',
         'sonarr_sync_paths': '1',
         'sonarr_target': 'plex',
         'sonarr_path_map': '',
@@ -1848,6 +1850,7 @@ def _build_suggestion_context(conn, today, leaving_ids):
     pool_shows = [n for n, _pool in list_pool_folders()]
     queued = {r['show_name'].lower() for r in conn.execute(
         f"SELECT show_name FROM {QUEUE_TABLE} WHERE triggered_at IS NULL").fetchall()}
+    queued |= {r['name_key'] for r in conn.execute(f"SELECT name_key FROM {UP_NEXT_TABLE}").fetchall()}
 
     _prefetch_pool_lookups(conn, [f for f in pool_shows if f.lower() not in queued], POOL_RECOMMENDATION_SCAN_CAP)
 
@@ -3045,6 +3048,9 @@ def run_migrations(conn):
     if current < 22:
         _migrate_v22_pool_marks(conn)
 
+    if current < 23:
+        _migrate_v23_up_next(conn)
+
     conn.execute(
         f"INSERT INTO {SETTINGS_TABLE} (key, value) VALUES ('schema_version', ?) "
         f"ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3241,6 +3247,38 @@ def _migrate_v15_target_end_date(conn):
     if 'plan_mode' not in existing_cols:
         conn.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN plan_mode TEXT;")
         log.info("Added plan_mode column.")
+
+
+def _migrate_v23_up_next(conn):
+    """One ranked Up Next list for all shows. show_queue still holds what has
+    been picked to follow a particular show; up_next is the list picks come
+    from. up_next_slots remembers a slot you emptied ('hold', so it is not
+    refilled behind your back) or were already asked about ('asked')."""
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {UP_NEXT_TABLE} (
+            name_key TEXT PRIMARY KEY,
+            show_name TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            episodes_per_drop INTEGER,
+            added_at TEXT NOT NULL
+        );
+    """)
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {UP_NEXT_SLOTS_TABLE} (
+            show_id INTEGER PRIMARY KEY,
+            show_name TEXT NOT NULL,
+            state TEXT NOT NULL
+        );
+    """)
+    cols = {r['name'] for r in conn.execute(f"PRAGMA table_info({QUEUE_TABLE})").fetchall()}
+    if 'note' not in cols:
+        conn.execute(f"ALTER TABLE {QUEUE_TABLE} ADD COLUMN note TEXT;")
+    # Picking is on by default now; existing per-show queues are moved to the
+    # list the first time it is used (that needs the files, not just the db).
+    for key, value in (('auto_queue_enabled', '1'), ('up_next_import_pending', '1')):
+        conn.execute(f"INSERT INTO {SETTINGS_TABLE} (key, value) VALUES (?, ?) "
+                     f"ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+    log.info("Added the Up Next list.")
 
 
 def _migrate_v22_pool_marks(conn):
@@ -4272,30 +4310,527 @@ AUTO_QUEUE_DAYS_AHEAD = 7
 
 
 def run_auto_queue():
-    """Opt-in: queues the best suggestion for every show that ends within a
-    week (or has finished) with nothing lined up after it. Returns the list
-    of [(ending show, queued show, days_text)] it queued."""
-    if get_setting('auto_queue_enabled', '0') != '1':
+    """Fills every slot that ends within a week (or has finished) from the Up
+    Next list. Returns [(ending show, picked show, days_text)]."""
+    import_legacy_queue()
+    with closing(get_db()) as conn:
+        # forget slot notes for shows that have gone
+        conn.execute(f"DELETE FROM {UP_NEXT_SLOTS_TABLE} WHERE NOT EXISTS (SELECT 1 FROM {TABLE_NAME} t "
+                     f"WHERE t.id = {UP_NEXT_SLOTS_TABLE}.show_id AND t.show_name = {UP_NEXT_SLOTS_TABLE}.show_name)")
+        conn.commit()
+    if get_setting('auto_queue_enabled', '1') != '1':
         return []
     done = []
     for e in shows_ending_without_successor(days=AUTO_QUEUE_DAYS_AHEAD):
-        rec = {}
-        for _ in range(12):      # a big pool is indexed in batches; let it finish
-            rec = get_recommendations_for_show(e['id'])
-            if rec.get('status') != 'ok' or not rec.get('unindexed'):
-                break
-        picks = [r for r in (rec.get('recommendations') or []) if r.get('kind') == 'match']
-        if rec.get('status') != 'ok' or not picks:
+        shows = load_shows()
+        anchor = next((sh for sh in shows if sh['id'] == e['id']), None)
+        if not anchor:
+            continue
+        with closing(get_db()) as conn:
+            slot = conn.execute(f"SELECT state FROM {UP_NEXT_SLOTS_TABLE} WHERE show_id = ?", (e['id'],)).fetchone()
+        if slot and slot['state'] == 'hold':
+            continue
+        choice = choose_from_up_next(anchor, shows)
+        if not choice['name']:
+            if not slot:
+                with closing(get_db()) as conn:
+                    conn.execute(f"INSERT OR REPLACE INTO {UP_NEXT_SLOTS_TABLE} (show_id, show_name, state) VALUES (?, ?, 'asked')",
+                                 (e['id'], e['name']))
+                    conn.commit()
+                send_notification('queued', f"❔ Nothing on your Up Next list to follow '{e['name']}'. "
+                                            f"Open Up Next to approve a suggestion.")
             continue
         try:
-            res = queue_successor(e['id'], picks[0]['name'], auto=True)
+            res = assign_up_next(anchor['id'], choice['name'], auto=True, choice=choice)
         except ValueError as err:
-            log.warning("Auto-queue skipped '%s': %s", picks[0]['name'], err)
+            log.warning("Up Next could not line up '%s': %s", choice['name'], err)
             continue
-        done.append((e['name'], picks[0]['name'], res['days_text']))
-        send_notification('queued', f"➕ Auto-queued '{picks[0]['name']}' to follow '{e['name']}' (drops {res['days_text']}). "
-                                    f"Remove it from {e['name']}'s page if you'd rather pick something else.")
+        done.append((e['name'], choice['name'], res['days_text']))
+        send_notification('queued', f"➕ '{choice['name']}' will follow '{e['name']}' (drops {res['days_text']}). "
+                                    f"{choice['why']} Swap or undo it on the Up Next page.")
     return done
+
+
+# ---------------------------------------------------------------------------
+# Up Next: one ranked list for every show. When a show is about to end, the
+# highest-ranked entry that does not clash with what else will be running is
+# lined up in show_queue, on the day with the least viewing time.
+# ---------------------------------------------------------------------------
+
+UP_NEXT_SAME_GENRE_LIMIT = 2      # a third running show of one kind clashes
+UP_NEXT_MAX_FORM_SHARE = 0.75     # animation or live action above this clashes
+UP_NEXT_LONG_MINUTES = 35
+UP_NEXT_DEFAULT_MINUTES = 40
+UP_NEXT_GENERIC_MIN_SAMPLE = 6    # too few cached shows to call a genre generic
+ANIMATION_GENRES = {'animation', 'anime'}
+
+
+def _generic_genres(conn):
+    """Genres on more than half of the cached pool say nothing about likeness."""
+    rows = conn.execute(
+        f"SELECT g.genres FROM {POOL_TVDB_CACHE_TABLE} p JOIN {TVDB_GENRE_CACHE_TABLE} g ON g.tvdb_id = p.tvdb_id").fetchall()
+    if len(rows) < UP_NEXT_GENERIC_MIN_SAMPLE:
+        return set()
+    counts = {}
+    for r in rows:
+        for genre in filter(None, r['genres'].split(',')):
+            counts[genre] = counts.get(genre, 0) + 1
+    return {g for g, n in counts.items() if n / len(rows) > GENERIC_GENRE_THRESHOLD}
+
+
+def _show_facts(conn, name, tvdb_id, animated):
+    genres, runtime = set(), None
+    if tvdb_id:
+        try:
+            genres = set(get_genre_data_for_tvdb_id(conn, tvdb_id).get('genres', []))
+            runtime = (get_profile_for_tvdb_id(conn, tvdb_id) or {}).get('runtime')
+        except Exception as e:
+            log.warning("TVDB details unavailable for '%s': %s", name, e)
+    return {'name': name, 'genres': genres, 'runtime': runtime,
+            'animated': animated or bool({g.lower() for g in genres} & ANIMATION_GENRES)}
+
+
+def _pool_facts(conn, name):
+    tvdb_id = None
+    try:
+        tvdb_id = resolve_pool_folder_tvdb_id(conn, name)
+    except Exception as e:
+        log.warning("Could not match '%s' on TVDB: %s", name, e)
+    mark = get_pool_marks(conn).get(name.lower(), {})
+    in_animation_pool = bool(ANIMATION_POOL_DIR) and find_pool_for(name) == pool_dirs()[-1] and len(pool_dirs()) > 1
+    return _show_facts(conn, name, tvdb_id, bool(mark.get('animation')) or in_animation_pool)
+
+
+def _running_lineup(conn, anchor, shows, extra=()):
+    """What will be on alongside a show that starts when `anchor` ends: active
+    shows still running by then, plus everything already lined up. `extra` is
+    [(facts, days, per_drop)] for picks being previewed but not saved."""
+    starts = _suggestion_start_date(anchor, None, today_local())
+    queued = conn.execute(
+        f"SELECT show_name, trigger_show_id, release_days, episodes_per_drop FROM {QUEUE_TABLE} WHERE triggered_at IS NULL").fetchall()
+    replaced = {q['trigger_show_id'] for q in queued if q['trigger_show_id']}
+    lineup = []
+    for sh in shows:
+        if sh['id'] == anchor['id'] or sh['paused'] or sh['completed_at']:
+            continue
+        end = sh.get('estimated_end')
+        if end and end <= starts and (sh['id'] in replaced or end < starts):
+            continue
+        f = _show_facts(conn, sh['show_name'], sh.get('tvdb_id'), show_is_animated(sh))
+        f.update(days=parse_release_days(sh['release_days']), per_drop=sh['episodes_per_drop'] or 1)
+        lineup.append(f)
+    for q in queued:
+        if q['trigger_show_id'] == anchor['id']:
+            continue
+        f = _pool_facts(conn, q['show_name'])
+        f.update(days=parse_release_days(q['release_days']), per_drop=q['episodes_per_drop'] or 1)
+        lineup.append(f)
+    for facts, days, per_drop in extra:
+        lineup.append(dict(facts, days=days, per_drop=per_drop))
+    return lineup
+
+
+def _clash_reason(cand, lineup, generic):
+    """Why `cand` would be too much of the same thing, or None."""
+    return _genre_clash(cand, lineup, generic) or _form_clash(cand, lineup)
+
+
+def _genre_clash(cand, lineup, generic):
+    for genre in sorted(cand['genres'] - generic):
+        if genre.lower() in ANIMATION_GENRES:
+            continue
+        same = [s['name'] for s in lineup if genre in s['genres']]
+        if len(same) >= UP_NEXT_SAME_GENRE_LIMIT:
+            return f"would be {genre.lower()} show number {len(same) + 1}, alongside {' and '.join(same[:2])}"
+    return None
+
+
+def _form_clash(cand, lineup):
+    total = len(lineup) + 1
+    alike = 1 + sum(1 for s in lineup if s['animated'] == cand['animated'])
+    if total >= 3 and alike / total > UP_NEXT_MAX_FORM_SHARE:
+        kind = 'animated' if cand['animated'] else 'live action'
+        return f"would make {alike} of {total} running shows {kind}"
+    return None
+
+
+def _one_length_only(cand, lineup):
+    """True when adding cand leaves every running show long, or every one short."""
+    lengths = [s['runtime'] > UP_NEXT_LONG_MINUTES for s in lineup if s['runtime']]
+    return bool(cand['runtime']) and len(lengths) >= 2 and set(lengths) == {cand['runtime'] > UP_NEXT_LONG_MINUTES}
+
+
+def _best_days(cand, lineup, count, per_drop, prefer):
+    """`count` weekdays with the least viewing time, then the fewest shows of a
+    shared genre. Returns (days, reason)."""
+    known = sorted(s['runtime'] for s in lineup if s['runtime'])
+    fallback = known[len(known) // 2] if known else UP_NEXT_DEFAULT_MINUTES
+    minutes, alike = [0] * 7, [0] * 7
+    for s in lineup:
+        for d in s['days']:
+            minutes[d] += (s['runtime'] or fallback) * s['per_drop']
+            alike[d] += bool(s['genres'] & cand['genres'])
+    chosen = sorted(sorted(range(7), key=lambda d: (minutes[d], alike[d], d not in prefer, d))[:max(1, min(count, 7))])
+    first = chosen[0]
+    names = ' & '.join(WEEKDAY_NAMES[d] for d in chosen)
+    load = f"about {minutes[first]} min already on {WEEKDAY_NAMES[first]}" if minutes[first] else "nothing else on then"
+    return chosen, f"{names}: {load}."
+
+
+def get_up_next():
+    with closing(get_db()) as conn:
+        return [dict(r) for r in conn.execute(
+            f"SELECT * FROM {UP_NEXT_TABLE} ORDER BY position, added_at").fetchall()]
+
+
+def choose_from_up_next(anchor, shows, extra=(), taken=()):
+    """Which list entry should follow `anchor`. Nothing is saved. Returns
+    {'name' (None if nothing is available), 'why', 'skipped': [{name, why}],
+    'days', 'days_reason', 'per_drop', 'facts', 'forced'}."""
+    with closing(get_db()) as conn:
+        busy = {r['show_name'].lower() for r in conn.execute(
+            f"SELECT show_name FROM {QUEUE_TABLE} WHERE triggered_at IS NULL "
+            f"AND (trigger_show_id IS NULL OR trigger_show_id != ?)", (anchor['id'],)).fetchall()}
+        busy |= {sh['show_name'].lower() for sh in shows} | {n.lower() for n in taken}
+        generic = _generic_genres(conn)
+        lineup = _running_lineup(conn, anchor, shows, extra)
+        fits, clashed = [], []
+        for item in get_up_next():
+            if item['name_key'] in busy or not find_pool_for(item['show_name']):
+                continue
+            facts = _pool_facts(conn, item['show_name'])
+            reason = _clash_reason(facts, lineup, generic)
+            if reason:
+                clashed.append((item, facts, reason))
+            else:
+                fits.append((item, facts))
+                if len(fits) == 2:
+                    break
+    skipped = [{'name': i['show_name'], 'why': r} for i, _f, r in clashed]
+    forced = False
+    # Too much of one form matters less than a third show of one genre: if
+    # nothing passes both, the highest one that only upsets the mix goes.
+    mix_only = next((c for c in clashed if not _genre_clash(c[1], lineup, generic)), None)
+    if fits:
+        item, facts = fits[0]
+        why = "Next on your list that fits."
+        if len(fits) == 2 and _one_length_only(facts, lineup) and not _one_length_only(fits[1][1], lineup):
+            skipped.append({'name': item['show_name'], 'why': 'the next one down mixes up episode lengths better'})
+            item, facts = fits[1]
+            why = "Chosen for a mix of episode lengths."
+    elif mix_only:
+        item, facts, reason = mix_only
+        why = f"Highest on your list without a genre clash, though it {reason}."
+        skipped = [x for x in skipped if x['name'] != item['show_name']]
+    elif clashed:
+        item, facts, reason = clashed[0]
+        forced, why = True, f"Everything on your list clashes, so your top choice goes ({reason})."
+        skipped = skipped[1:]
+    else:
+        return {'name': None, 'why': 'Nothing on your list is available.', 'skipped': [], 'forced': False}
+    per_drop = item['episodes_per_drop'] or anchor['episodes_per_drop'] or 1
+    prefer = parse_release_days(anchor['release_days'])
+    days, days_reason = _best_days(facts, lineup, len(prefer), per_drop, prefer)
+    return {'name': item['show_name'], 'why': why, 'skipped': skipped, 'forced': forced,
+            'days': days, 'days_reason': days_reason, 'per_drop': per_drop, 'facts': facts}
+
+
+def assign_up_next(anchor_id, show_name, auto=False, choice=None):
+    """Lines `show_name` up to start when show `anchor_id` ends, replacing
+    whatever was lined up. Raises ValueError with a message for the user."""
+    safe_show_path(POOL_DIR, show_name)
+    if not find_pool_for(show_name):
+        raise ValueError(f"'{show_name}' was not found in the pool directory")
+    shows = load_shows()
+    anchor = next((sh for sh in shows if sh['id'] == anchor_id), None)
+    if not anchor:
+        raise ValueError("Show not found")
+    if any(sh['show_name'].lower() == show_name.lower() for sh in shows):
+        raise ValueError(f"'{show_name}' is already dripping")
+    with closing(get_db()) as conn:
+        elsewhere = conn.execute(
+            f"SELECT 1 FROM {QUEUE_TABLE} WHERE triggered_at IS NULL AND lower(show_name) = lower(?) "
+            f"AND (trigger_show_id IS NULL OR trigger_show_id != ?)", (show_name, anchor_id)).fetchone()
+        if elsewhere:
+            raise ValueError(f"'{show_name}' is already lined up elsewhere")
+        if choice is None:       # picked by hand: only the day needs working out
+            item = conn.execute(f"SELECT episodes_per_drop FROM {UP_NEXT_TABLE} WHERE name_key = ?",
+                                (show_name.lower(),)).fetchone()
+            facts = _pool_facts(conn, show_name)
+            lineup = _running_lineup(conn, anchor, shows)
+            per_drop = (item['episodes_per_drop'] if item else None) or anchor['episodes_per_drop'] or 1
+            prefer = parse_release_days(anchor['release_days'])
+            days, days_reason = _best_days(facts, lineup, len(prefer), per_drop, prefer)
+            clash = _clash_reason(facts, lineup, _generic_genres(conn))
+            choice = {'why': 'You chose this.' + (f" Heads up: it {clash}." if clash else ''),
+                      'days': days, 'days_reason': days_reason, 'per_drop': per_drop, 'skipped': []}
+        release_days = ','.join(str(d) for d in choice['days'])
+        note = ' '.join([choice['why'], choice['days_reason']] +
+                        [f"Skipped {x['name']}: {x['why']}." for x in choice['skipped']])
+        conn.execute(f"DELETE FROM {QUEUE_TABLE} WHERE trigger_type = 'after_show' AND trigger_show_id = ? "
+                     f"AND triggered_at IS NULL", (anchor_id,))
+        conn.execute(f"DELETE FROM {UP_NEXT_SLOTS_TABLE} WHERE show_id = ?", (anchor_id,))
+        conn.execute(
+            f"""INSERT INTO {QUEUE_TABLE}
+                (show_name, trigger_type, trigger_show_id, trigger_date, release_days, episodes_per_drop, created_at, auto, note)
+                VALUES (?, 'after_show', ?, NULL, ?, ?, ?, ?, ?)""",
+            (show_name, anchor_id, release_days, choice['per_drop'], now_local().isoformat(), 1 if auto else 0, note))
+        days_text = ' & '.join(WEEKDAY_NAMES[d] for d in choice['days'])
+        log_history(conn, anchor_id, show_name, 'queued',
+                    f"{'Up Next picked this' if auto else 'Queued'} to follow {anchor['show_name']}, dropping {days_text}")
+        conn.commit()
+    return {'days_text': days_text, 'release_days': release_days, 'note': note}
+
+
+def add_to_up_next(show_name, episodes_per_drop=None):
+    """Adds a pool show to the bottom of the list. False if already on it."""
+    safe_show_path(POOL_DIR, show_name)
+    if not find_pool_for(show_name):
+        raise ValueError(f"'{show_name}' was not found in the pool directory")
+    with closing(get_db()) as conn:
+        cur = conn.execute(
+            f"INSERT OR IGNORE INTO {UP_NEXT_TABLE} (name_key, show_name, position, episodes_per_drop, added_at) "
+            f"VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM {UP_NEXT_TABLE}), ?, ?)",
+            (show_name.lower(), show_name, episodes_per_drop, now_local().isoformat()))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def import_legacy_queue():
+    """Once, after upgrading: per-show queue entries join the list, ordered by
+    which show ends first. Ones due within a week stay lined up as well."""
+    if get_setting('up_next_import_pending', '0') != '1':
+        return
+    shows = {sh['id']: sh for sh in load_shows()}
+    horizon = today_local() + timedelta(days=AUTO_QUEUE_DAYS_AHEAD)
+    with closing(get_db()) as conn:
+        rows = [dict(r) for r in conn.execute(
+            f"SELECT * FROM {QUEUE_TABLE} WHERE trigger_type = 'after_show' AND triggered_at IS NULL").fetchall()]
+
+    def ends(row):
+        sh = shows.get(row['trigger_show_id'])
+        if not sh or sh['paused']:
+            return date.max
+        return date.min if sh['completed_at'] else (sh.get('estimated_end') or date.max)
+
+    for row in sorted(rows, key=lambda r: (ends(r), r['created_at'])):
+        if not find_pool_for(row['show_name']):
+            continue                  # leave it where it is rather than lose it
+        add_to_up_next(row['show_name'], row['episodes_per_drop'])
+        sh = shows.get(row['trigger_show_id'])
+        if sh and ends(row) > horizon:
+            with closing(get_db()) as conn:
+                conn.execute(f"DELETE FROM {QUEUE_TABLE} WHERE id = ?", (row['id'],))
+                conn.commit()
+    set_setting('up_next_import_pending', '0')
+
+
+def build_up_next_view(days_ahead=60):
+    """Everything the Up Next page shows. Saves nothing (bar the one-off
+    import). Slots with no pick yet get a preview of what would be chosen."""
+    import_legacy_queue()
+    shows = load_shows()
+    with closing(get_db()) as conn:
+        pending = [dict(r) for r in conn.execute(
+            f"SELECT * FROM {QUEUE_TABLE} WHERE triggered_at IS NULL ORDER BY created_at").fetchall()]
+        held = {r['show_id'] for r in conn.execute(
+            f"SELECT show_id FROM {UP_NEXT_SLOTS_TABLE} WHERE state = 'hold'").fetchall()}
+    auto_on = get_setting('auto_queue_enabled', '1') == '1'
+    today = today_local()
+    ending = []
+    for sh in shows:
+        end = sh.get('estimated_end')
+        if sh['paused']:
+            continue
+        if sh['completed_at'] or (end and end <= today + timedelta(days=days_ahead)):
+            ending.append(sh)
+    ending.sort(key=lambda sh: (not sh['completed_at'], sh.get('estimated_end') or today, sh['show_name'].lower()))
+
+    slots, extra, taken = [], [], []
+    for sh in ending:
+        picks = [q for q in pending if q['trigger_type'] == 'after_show' and q['trigger_show_id'] == sh['id']]
+        slot = {'id': sh['id'], 'name': sh['show_name'], 'finished': bool(sh['completed_at']),
+                'ends': None if sh['completed_at'] or not sh.get('estimated_end') else sh['estimated_end'].isoformat(),
+                'held': sh['id'] in held, 'preview': None,
+                'picks': [{'entry_id': q['id'], 'name': q['show_name'], 'auto': bool(q['auto']), 'note': q.get('note') or '',
+                           'days': format_release_days(q['release_days'])} for q in picks]}
+        if not picks and not slot['held']:
+            c = choose_from_up_next(sh, shows, extra=extra, taken=taken)
+            if c['name']:
+                taken.append(c['name'])
+                extra.append((c['facts'], c['days'], c['per_drop']))
+                slot['preview'] = {'name': c['name'], 'why': c['why'], 'days': format_release_days(','.join(map(str, c['days']))),
+                                   'days_reason': c['days_reason'], 'skipped': c['skipped']}
+        slots.append(slot)
+
+    names = {sh['id']: sh['show_name'] for sh in shows}
+    lined = {q['show_name'].lower(): q for q in pending}
+    items = []
+    for item in get_up_next():
+        q = lined.get(item['name_key'])
+        status = ''
+        if q:
+            status = f"starts {q['trigger_date']}" if q['trigger_type'] == 'date' else \
+                f"follows {names.get(q['trigger_show_id'], 'a finished show')}"
+        elif not find_pool_for(item['show_name']):
+            status = 'not in the pool right now'
+        items.append({'name': item['show_name'], 'status': status, 'lined_up': bool(q)})
+    return {'status': 'success', 'auto': auto_on, 'notice_days': AUTO_QUEUE_DAYS_AHEAD, 'slots': slots, 'items': items,
+            'dated': [{'entry_id': q['id'], 'name': q['show_name'], 'date': q['trigger_date'],
+                       'days': format_release_days(q['release_days'])} for q in pending if q['trigger_type'] == 'date']}
+
+
+def build_up_next_ideas(filters, today=None):
+    """Pool shows to put on the list: a few per ending show that would fit its
+    slot ('gaps'), and everything else, filtered."""
+    today = today or today_local()
+    view = build_up_next_view(days_ahead=21)
+    shows = load_shows()
+    by_id = {sh['id']: sh for sh in shows}
+    with closing(get_db()) as conn:
+        open_ids = [s['id'] for s in view['slots'] if not s['picks']]
+        ctx = _build_suggestion_context(conn, today, set(open_ids))
+        generic = _generic_genres(conn)
+
+        def card(c, why):
+            found = find_pool_for(c['name'])
+            profile = get_profile_for_tvdb_id(conn, c['tvdb_id'], allow_fetch=False) or {}
+            return {'name': c['name'], 'poster_url': c['poster_url'], 'genres': sorted(c['genres']),
+                    'episodes': count_video_files(os.path.join(found, c['name'])) if found else 0,
+                    'status': profile.get('status') or '', 'why': why,
+                    'animated': _pool_facts(conn, c['name'])['animated']}
+
+        everything, cards = [], {}
+        for c in sorted(ctx['candidates'], key=lambda c: (not c['shortlisted'], -c['taste'], c['name'].lower())):
+            why = []
+            if c['shortlisted']:
+                why.append('on your shortlist')
+            if c['taste'] > 0.4:
+                why.append('fits what you watch')
+            fresh = sorted(c['distinct'] - (set().union(*ctx['lineup']) if ctx['lineup'] else set()))
+            if fresh and ctx['lineup']:
+                why.append('adds ' + ', '.join(fresh[:2]) + ' to your week')
+            cards[c['name']] = card(c, why)
+            everything.append(cards[c['name']])
+
+        gaps, offered = [], set()
+        for slot in view['slots']:
+            if slot['picks'] or slot['id'] not in by_id:
+                continue
+            lineup = _running_lineup(conn, by_id[slot['id']], shows)
+            fits = [x for x in everything if x['name'] not in offered
+                    and not _clash_reason(_pool_facts(conn, x['name']), lineup, generic)][:4]
+            offered |= {x['name'] for x in fits}
+            gaps.append({'show': slot['name'], 'ends': slot['ends'], 'finished': slot['finished'],
+                         'ideas': [dict(x, why=['fits alongside what will be running'] + x['why']) for x in fits]})
+
+    def keep(x):
+        if filters.get('genre') and filters['genre'] not in x['genres']:
+            return False
+        if filters.get('status') and x['status'] != filters['status']:
+            return False
+        if filters.get('form') and x['animated'] != (filters['form'] == 'animation'):
+            return False
+        n, length = x['episodes'], filters.get('length')
+        return not length or {'short': n <= 20, 'medium': 20 < n <= 60, 'long': n > 60}.get(length, True)
+
+    return {'status': 'success', 'gaps': gaps, 'ideas': [x for x in everything if keep(x)],
+            'genres': sorted({g for x in everything for g in x['genres']}),
+            'unindexed': ctx['unindexed'], 'hidden': ctx['hidden']}
+
+
+@app.route('/up-next')
+def up_next_page():
+    return render_template('up_next.html', active_tab='upnext', view='list')
+
+
+@app.route('/up-next/ideas')
+def up_next_ideas_page():
+    return render_template('up_next.html', active_tab='upnext', view='ideas')
+
+
+@app.route('/api/up-next', methods=['GET'])
+def api_up_next():
+    return jsonify(build_up_next_view())
+
+
+@app.route('/api/up-next/ideas', methods=['GET'])
+def api_up_next_ideas():
+    return jsonify(build_up_next_ideas({k: request.args.get(k, '') for k in ('genre', 'status', 'form', 'length')}))
+
+
+@app.route('/api/up-next/<action>', methods=['POST'])
+def api_up_next_action(action):
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name') or '').strip()
+
+    def fail(message, code=400):
+        return jsonify({"status": "error", "message": message}), code
+
+    try:
+        import_legacy_queue()
+        if action in ('add', 'remove', 'move', 'assign', 'schedule') and not name:
+            return fail('name is required')
+        if action == 'add':
+            added = add_to_up_next(name)
+            message = f"'{name}' added to Up Next." if added else f"'{name}' is already on Up Next."
+        elif action == 'remove':
+            with closing(get_db()) as conn:
+                conn.execute(f"DELETE FROM {UP_NEXT_TABLE} WHERE name_key = ?", (name.lower(),))
+                conn.execute(f"DELETE FROM {QUEUE_TABLE} WHERE lower(show_name) = lower(?) AND triggered_at IS NULL", (name,))
+                conn.commit()
+            message = f"'{name}' removed from Up Next."
+        elif action == 'move':
+            order = [i['name_key'] for i in get_up_next()]
+            if name.lower() not in order:
+                return fail('not on the list', 404)
+            at = order.index(name.lower())
+            to = max(0, min(len(order) - 1, at + (-1 if data.get('direction') == 'up' else 1)))
+            order.insert(to, order.pop(at))
+            with closing(get_db()) as conn:
+                conn.executemany(f"UPDATE {UP_NEXT_TABLE} SET position = ? WHERE name_key = ?",
+                                 [(n, key) for n, key in enumerate(order, 1)])
+                conn.commit()
+            message = ''
+        elif action == 'assign':
+            res = assign_up_next(int(data.get('show_id') or 0), name)
+            message = f"'{name}' lined up - drops {res['days_text']}."
+        elif action in ('undo', 'resume'):
+            show_id = int(data.get('show_id') or 0)
+            with closing(get_db()) as conn:
+                show = conn.execute(f"SELECT show_name FROM {TABLE_NAME} WHERE id = ?", (show_id,)).fetchone()
+                if not show:
+                    return fail('Show not found', 404)
+                if action == 'undo':
+                    conn.execute(f"DELETE FROM {QUEUE_TABLE} WHERE trigger_type = 'after_show' AND trigger_show_id = ? "
+                                 f"AND triggered_at IS NULL", (show_id,))
+                    conn.execute(f"INSERT OR REPLACE INTO {UP_NEXT_SLOTS_TABLE} (show_id, show_name, state) VALUES (?, ?, 'hold')",
+                                 (show_id, show['show_name']))
+                    message = f"Nothing will follow '{show['show_name']}' unless you choose it."
+                else:
+                    conn.execute(f"DELETE FROM {UP_NEXT_SLOTS_TABLE} WHERE show_id = ?", (show_id,))
+                    message = "Picking is back on for this one."
+                conn.commit()
+        elif action == 'schedule':
+            start = parse_target_date(data.get('date'))
+            if not start or start < today_local():
+                return fail('pick a date from today onwards')
+            add_to_up_next(name)
+            with closing(get_db()) as conn:
+                if conn.execute(f"SELECT 1 FROM {QUEUE_TABLE} WHERE lower(show_name) = lower(?) AND triggered_at IS NULL",
+                                (name,)).fetchone():
+                    return fail(f"'{name}' is already lined up")
+                day, _reason = suggest_release_day()
+                conn.execute(f"INSERT INTO {QUEUE_TABLE} (show_name, trigger_type, trigger_date, release_days, "
+                             f"episodes_per_drop, created_at) VALUES (?, 'date', ?, ?, 1, ?)",
+                             (name, start.isoformat(), str(day), now_local().isoformat()))
+                conn.commit()
+            message = f"'{name}' starts {start.isoformat()}, dropping {WEEKDAY_NAMES[day]}."
+        else:
+            return fail('unknown action', 404)
+    except ValueError as e:
+        return fail(str(e))
+    return jsonify({"status": "success", "message": message})
 
 
 def series_known_ended(show):
@@ -4668,6 +5203,13 @@ def run_drip_job(force_show_id=None, skip_cooldown=False):
         check_and_advance_queue(trigger_show_id=None)
 
         run_scheduled_backup_if_due()
+
+        # Line up replacements before this run can send a finished show away.
+        if get_setting('dry_run', '0') != '1':
+            try:
+                run_auto_queue()
+            except Exception as e:
+                log.error("Up Next picking failed: %s", e)
 
     # Global dry-run mode. Lets someone watch a full week of scheduled
     # behaviour play out with zero files touched and zero database writes,
@@ -6789,6 +7331,7 @@ def promote_show_internal(show_name, release_days_str, episodes_per_drop, target
             return False, f"Could not move '{show_name}' into the vault: {move_err}", None, 500
 
         clear_dripped(conn, new_id)
+        conn.execute(f"DELETE FROM {UP_NEXT_TABLE} WHERE name_key = ?", (show_name.lower(),))
         log_history(conn, new_id, show_name, 'promoted',
                     f"Moved from pool into vault ({episodes_per_drop}/drop, {format_release_days(release_days_str)})")
         conn.commit()
@@ -7011,7 +7554,7 @@ def settings_page():
         'tvdb_pin': get_setting('tvdb_pin', ''),
         'sonarr_url': get_setting('sonarr_url', ''),
         'sonarr_api_key': get_setting('sonarr_api_key', ''),
-        'auto_queue_enabled': get_setting('auto_queue_enabled', '0') == '1',
+        'auto_queue_enabled': get_setting('auto_queue_enabled', '1') == '1',
         'sonarr_sync_paths': get_setting('sonarr_sync_paths', '1') == '1',
         'sonarr_path_map': get_setting('sonarr_path_map', ''),
         'sonarr_target': get_setting('sonarr_target', 'plex'),
@@ -7554,6 +8097,8 @@ def api_return_to_pool(show_id):
     if not row['completed_at']:
         return jsonify({"status": "error", "message": "That show hasn't finished yet - it's still dripping."}), 400
     try:
+        if get_setting('dry_run', '0') != '1':
+            run_auto_queue()          # line up a replacement before it leaves
         outcome = run_drip_job(force_show_id=show_id, skip_cooldown=True)
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500

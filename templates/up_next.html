@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Up next - Unbinge{% endblock %}
+
+{% block extra_head %}
+<style>
+    .un-tabs { display: flex; gap: 6px; margin-bottom: 1rem; }
+    .un-row { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; }
+    .un-row:last-child { border-bottom: none; }
+    .un-main { flex: 1; min-width: 200px; line-height: 1.55; overflow-wrap: anywhere; }
+    .un-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .un-sub { color: var(--text-faint); font-size: 11.5px; }
+    .un-controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: .8rem; }
+    .un-controls input, .un-controls select, .un-actions select { background: var(--bg); border: 1px solid var(--border-strong); color: var(--text); padding: 6px 8px; border-radius: 3px; font-size: 12px; max-width: 100%; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header"><h1 class="mast">up next</h1></div>
+<div class="un-tabs">
+    <a href="/up-next" class="btn btn-sm {{ 'btn-primary' if view == 'list' }}">my list</a>
+    <a href="/up-next/ideas" class="btn btn-sm {{ 'btn-primary' if view == 'ideas' }}">ideas</a>
+</div>
+
+{% if view == 'list' %}
+<div class="panel">
+    <h2>{{ icon('calendar', 14) }}shows ending</h2>
+    <p class="panel-hint" id="autoHint">the next 60 days.</p>
+    <div id="slots"><p class="un-sub">loading…</p></div>
+</div>
+<div class="panel">
+    <h2>{{ icon('list', 14) }}the list</h2>
+    <p class="panel-hint">highest first. a show that would clash is passed over and keeps its place.</p>
+    <div class="un-controls">
+        <input type="text" id="addName" list="poolDatalist" placeholder="add a show from your pool…" style="flex:1; min-width:180px;">
+        <datalist id="poolDatalist"></datalist>
+        <button type="button" class="btn btn-sm btn-primary" id="addBtn">{{ icon('plus', 13) }}add</button>
+    </div>
+    <div id="items"></div>
+</div>
+<div class="panel">
+    <h2>{{ icon('calendar', 14) }}start on a date</h2>
+    <p class="panel-hint">for a show that should begin on a particular day, whatever else is ending.</p>
+    <div class="un-controls">
+        <input type="text" id="dateName" list="poolDatalist" placeholder="show from your pool…" style="flex:1; min-width:180px;">
+        <input type="date" id="dateValue">
+        <button type="button" class="btn btn-sm" id="dateBtn">schedule</button>
+    </div>
+    <div id="dated"></div>
+</div>
+{% else %}
+<div id="gaps"></div>
+<div class="panel">
+    <h2>{{ icon('list', 14) }}all ideas from your pool</h2>
+    <div class="un-controls">
+        <select id="f_genre"><option value="">any genre</option></select>
+        <select id="f_form"><option value="">animated or live action</option><option value="animation">animated</option><option value="live">live action</option></select>
+        <select id="f_length"><option value="">any length</option><option value="short">short (≤20 eps)</option><option value="medium">medium (21-60)</option><option value="long">long (60+)</option></select>
+        <select id="f_status"><option value="">finished or ongoing</option><option value="ended">finished airing</option><option value="continuing">still airing</option></select>
+    </div>
+    <p class="un-sub" id="ideasNote">loading…</p>
+    <div class="poster-grid" id="ideas"></div>
+    <div id="hidden" style="margin-top:10px;"></div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+const VIEW = {{ view|tojson }};
+
+function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
+function button(label, onClick, title) {
+    const b = el('button', 'btn btn-sm', label);
+    b.type = 'button';
+    if (title) { b.title = title; b.setAttribute('aria-label', title); }
+    b.onclick = async () => { b.disabled = true; try { await onClick(); } finally { b.disabled = false; } };
+    return b;
+}
+async function post(url, body) {
+    try {
+        const res = await fetch(url, { method: 'POST', body: JSON.stringify(body),
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': window.UNBINGE_CSRF_TOKEN || '' } });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) unbingeToast(data.message || 'that failed - check the logs.', 'error');
+        else if (data.message) unbingeToast(data.message, 'success');
+        return res.ok;
+    } catch (err) { unbingeToast('network error.', 'error'); return false; }
+}
+async function act(action, body) {
+    const ok = await post('/api/up-next/' + action, body);
+    if (ok) await load();
+    return ok;
+}
+function shortDate(iso) {
+    return new Date(iso + 'T12:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+}
+function line(parent, text, cls) { parent.appendChild(el('div', cls, text)); }
+
+function renderSlot(slot, data) {
+    const row = el('div', 'un-row'), main = el('div', 'un-main'), actions = el('div', 'un-actions');
+    const head = el('div');
+    head.appendChild(el('strong', '', slot.name));
+    head.appendChild(el('span', 'un-sub', slot.finished ? ' · finished' : ' · ends about ' + shortDate(slot.ends)));
+    main.appendChild(head);
+
+    if (slot.picks.length) {
+        slot.picks.forEach(p => {
+            line(main, `→ ${p.name} · ${p.days}${p.auto ? ' · picked for you' : ''}`);
+            if (p.note) line(main, p.note, 'un-sub');
+        });
+        actions.appendChild(button('undo', () => act('undo', { show_id: slot.id })));
+    } else if (slot.held) {
+        line(main, 'left empty by you.', 'un-sub');
+        actions.appendChild(button('pick for me', () => act('resume', { show_id: slot.id })));
+    } else if (slot.preview) {
+        const p = slot.preview;
+        line(main, `likely: ${p.name} · ${p.days}`);
+        line(main, `${p.why} ${p.days_reason}`, 'un-sub');
+        p.skipped.forEach(s => line(main, `skipped ${s.name}: ${s.why}.`, 'un-sub'));
+        actions.appendChild(button('line it up now', () => act('assign', { show_id: slot.id, name: p.name })));
+    } else {
+        line(main, 'nothing on your list is available.', 'un-sub');
+        const idea = el('div', 'un-sub', 'looking for a suggestion…');
+        main.appendChild(idea);
+        // The suggestion is only ever added when you approve it.
+        fetch('/api/recommendations/' + slot.id).then(r => r.json()).then(rec => {
+            const first = (rec.recommendations || [])[0];
+            if (!first) { idea.textContent = rec.message || 'no suggestion yet - try the ideas tab.'; return; }
+            idea.textContent = `suggestion: ${first.name} · ${first.why.join(' · ')}`;
+            actions.prepend(button('approve', async () => {
+                if (await post('/api/up-next/add', { name: first.name })) await act('assign', { show_id: slot.id, name: first.name });
+            }));
+        }).catch(() => { idea.textContent = 'no suggestion available.'; });
+    }
+
+    const choices = data.items.filter(i => !i.lined_up && !i.status);
+    if (choices.length) {
+        const select = el('select');
+        select.setAttribute('aria-label', 'choose the show to follow ' + slot.name);
+        select.appendChild(new Option(slot.picks.length ? 'swap for…' : 'choose…', ''));
+        choices.forEach(i => select.appendChild(new Option(i.name, i.name)));
+        select.onchange = () => select.value && act('assign', { show_id: slot.id, name: select.value });
+        actions.appendChild(select);
+    }
+    row.append(main, actions);
+    return row;
+}
+
+function fill(id, nodes, empty) {
+    const box = document.getElementById(id);
+    box.innerHTML = '';
+    if (!nodes.length) box.appendChild(el('p', 'un-sub', empty));
+    nodes.forEach(n => box.appendChild(n));
+}
+
+async function loadList() {
+    const data = await (await fetch('/api/up-next')).json();
+    document.getElementById('autoHint').textContent = data.auto
+        ? `the next 60 days. a pick is made ${data.notice_days} days before a show ends; until then "likely" can change.`
+        : 'the next 60 days. automatic picking is off in settings, so nothing is lined up unless you choose it.';
+    fill('slots', data.slots.map(s => renderSlot(s, data)), 'nothing is ending soon.');
+    fill('items', data.items.map((item, n) => {
+        const row = el('div', 'un-row'), main = el('div', 'un-main'), actions = el('div', 'un-actions');
+        line(main, `${n + 1}. ${item.name}`);
+        if (item.status) line(main, item.status, 'un-sub');
+        const up = button('↑', () => act('move', { name: item.name, direction: 'up' }), 'move ' + item.name + ' up');
+        const down = button('↓', () => act('move', { name: item.name, direction: 'down' }), 'move ' + item.name + ' down');
+        up.disabled = n === 0;
+        down.disabled = n === data.items.length - 1;
+        actions.append(up, down, button('remove', () => act('remove', { name: item.name })));
+        row.append(main, actions);
+        return row;
+    }), 'your list is empty. add a show above, or from the ideas tab.');
+    fill('dated', data.dated.map(d => {
+        const row = el('div', 'un-row');
+        row.append(el('div', 'un-main', `${d.name} · starts ${shortDate(d.date)} · ${d.days}`), button('cancel', async () => {
+            const res = await fetch(`/api/queue/entry/${d.entry_id}`, { method: 'DELETE', headers: { 'X-CSRFToken': window.UNBINGE_CSRF_TOKEN || '' } });
+            if (res.ok) await load(); else unbingeToast('that failed.', 'error');
+        }));
+        return row;
+    }), 'nothing scheduled by date.');
+}
+
+function ideaCard(idea) {
+    const card = el('div', 'poster-card'), image = el('div', 'poster-card-image'), body = el('div', 'poster-card-body');
+    if (idea.poster_url) {
+        const img = el('img');
+        img.src = idea.poster_url; img.alt = ''; img.loading = 'lazy';
+        image.appendChild(img);
+    } else {
+        image.textContent = idea.name.slice(0, 2).toUpperCase();
+    }
+    const meta = idea.why.concat(idea.episodes ? [idea.episodes + ' eps'] : [], idea.status === 'ended' ? ['finished airing'] : []);
+    const actions = el('div', 'poster-card-actions');
+    actions.append(
+        button('add to up next', () => act('add', { name: idea.name })),
+        button('not interested', async () => { if (await post('/api/suggestions/dismiss', { name: idea.name })) await load(); }, 'hide for 90 days'));
+    body.append(el('div', 'poster-card-title', idea.name), el('div', 'poster-card-meta', meta.join(' · ')), actions);
+    card.append(image, body);
+    return card;
+}
+
+let tries = 0;
+async function loadIdeas() {
+    const filters = ['genre', 'form', 'length', 'status'];
+    const query = new URLSearchParams(filters.map(f => [f, document.getElementById('f_' + f).value]));
+    const data = await (await fetch('/api/up-next/ideas?' + query)).json();
+
+    const genre = document.getElementById('f_genre'), chosen = genre.value;
+    genre.length = 1;
+    data.genres.forEach(g => genre.appendChild(new Option(g, g)));
+    genre.value = chosen;
+
+    const gaps = document.getElementById('gaps');
+    gaps.innerHTML = '';
+    data.gaps.forEach(gap => {
+        const panel = el('div', 'panel'), grid = el('div', 'poster-grid');
+        panel.appendChild(el('h2', '', `fills a gap: after ${gap.show}` + (gap.finished ? ' (finished)' : gap.ends ? ` (ends about ${shortDate(gap.ends)})` : '')));
+        gap.ideas.forEach(i => grid.appendChild(ideaCard(i)));
+        panel.appendChild(gap.ideas.length ? grid : el('p', 'un-sub', 'nothing new in your pool fits this slot.'));
+        gaps.appendChild(panel);
+    });
+
+    const list = document.getElementById('ideas');
+    list.innerHTML = '';
+    data.ideas.forEach(i => list.appendChild(ideaCard(i)));
+    const more = data.unindexed > 0 && tries++ < 25;
+    document.getElementById('ideasNote').textContent = more ? `still looking through your pool (${data.unindexed} to go)…`
+        : data.ideas.length ? `${data.ideas.length} show${data.ideas.length === 1 ? '' : 's'}. shows already on your list are left out.`
+        : 'nothing matches. try fewer filters, and check a tvdb key is set in settings.';
+    if (more) setTimeout(load, 400);
+    await loadHidden();
+}
+
+async function loadHidden() {
+    const data = await (await fetch('/api/suggestions/dismissed')).json();
+    const box = document.getElementById('hidden');
+    box.innerHTML = '';
+    if (!data.dismissed.length) return;
+    const details = el('details');
+    details.appendChild(el('summary', 'un-sub', `${data.dismissed.length} hidden`));
+    data.dismissed.forEach(d => {
+        const row = el('div', 'un-row');
+        row.append(el('div', 'un-main', `${d.name} (until ${d.until})`),
+                   button('restore', async () => { if (await post('/api/suggestions/restore', { name: d.name })) await load(); }));
+        details.appendChild(row);
+    });
+    box.appendChild(details);
+}
+
+function load() {
+    return (VIEW === 'list' ? loadList() : loadIdeas()).catch(() => unbingeToast('could not load up next.', 'error'));
+}
+
+if (VIEW === 'list') {
+    fetch('/api/pool').then(r => r.json()).then(data => (data.shows || []).forEach(name =>
+        document.getElementById('poolDatalist').appendChild(new Option(name, name)))).catch(() => {});
+    document.getElementById('addBtn').onclick = async () => {
+        const input = document.getElementById('addName');
+        if (input.value.trim() && await act('add', { name: input.value.trim() })) input.value = '';
+    };
+    document.getElementById('dateBtn').onclick = () => act('schedule', {
+        name: document.getElementById('dateName').value.trim(), date: document.getElementById('dateValue').value });
+} else {
+    ['genre', 'form', 'length', 'status'].forEach(f => document.getElementById('f_' + f).onchange = () => load());
+}
+load();
+</script>
+{% endblock %}

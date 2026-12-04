@@ -24,7 +24,7 @@
         {% if ending_notice %}
         <div class="bell-item bell-warn">
             <div class="bell-title">nothing queued to follow</div>
-            <div class="bell-body">{% for e in ending_notice[:4] %}<a href="/show/{{ e.id }}">{{ e.name }}</a>{% if e.state == 'finished' %} (finished){% elif e.ends %} (ends {{ e.ends }}){% endif %}{{ ', ' if not loop.last }}{% endfor %}{% if ending_notice|length > 4 %} and {{ ending_notice|length - 4 }} more{% endif %}</div>
+            <div class="bell-body">{% for e in ending_notice[:4] %}<a href="/up-next">{{ e.name }}</a>{% if e.state == 'finished' %} (finished){% elif e.ends %} (ends {{ e.ends }}){% endif %}{{ ', ' if not loop.last }}{% endfor %}{% if ending_notice|length > 4 %} and {{ ending_notice|length - 4 }} more{% endif %}</div>
         </div>
         {% endif %}
         {% if missed_run_notice %}
