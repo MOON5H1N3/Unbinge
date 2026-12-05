@@ -1952,3 +1952,46 @@ def test_setup_checks_vault_target_wants_unmonitor_on(harness):
         checks = unbinge.sonarr_setup_checks('http://x', 'k', '', 'vault', [], 1)
     by = {c['label']: c for c in checks}
     assert by['sonarr: unmonitor deleted episodes']['status'] == 'warn'
+
+
+# ---- TVDB matching ----
+
+def _res(name, year, tid):
+    return {'name': name, 'year': str(year), 'tvdb_id': tid}
+
+
+def test_title_key_ignores_punctuation_case_and_articles():
+    k = unbinge._title_key
+    assert k('Avatar - Seven Havens') == k('Avatar: Seven Havens')
+    assert k('S.W.A.T.') == k('SWAT')
+    assert k("Marvel's Spider-Man") == k('Marvels Spider Man')
+    assert k('The Office (US)') == k('Office')
+
+
+def test_pick_best_uses_year_and_refuses_weak_matches():
+    flash = [_res('The Flash', 1990, 1), _res('The Flash', 2014, 2)]
+    assert unbinge.tvdb_pick_best('The Flash', flash, 2014)['tvdb_id'] == 2
+    assert unbinge.tvdb_pick_best('The Flash', flash, 1990)['tvdb_id'] == 1
+    # the exact title beats the longer franchise name that TVDB listed first
+    avatar = [_res('Avatar: The Last Airbender', 2005, 1), _res('Avatar', 2009, 2)]
+    assert unbinge.tvdb_pick_best('Avatar', avatar)['tvdb_id'] == 2
+    assert unbinge.tvdb_pick_best('Zzzz Qqq', [_res('Totally Different', 2005, 1)]) is None
+
+
+def test_hyphenated_title_keeps_its_last_word():
+    assert unbinge._normalize_show_name_for_tvdb_search('Spider-Man') == 'Spider-Man'
+    assert unbinge._normalize_show_name_for_tvdb_search('Show.Name.S01.1080p.WEBRip.x264-GROUP') == 'Show Name'
+
+
+def test_plexmatch_tvdb_id_beats_search(harness):
+    d = harness.pool / 'Some Odd Folder'
+    d.mkdir()
+    (d / '.plexmatch').write_text('Title: X\nTvdbId: 460458\n')
+    with patch.object(unbinge, 'tvdb_search_series', side_effect=AssertionError('should not search')):
+        assert unbinge.tvdb_match_folder('Some Odd Folder') == 460458
+
+
+def test_match_folder_picks_scored_result_not_first(harness):
+    results = [_res('Avatar: The Last Airbender', 2005, 1), _res('Avatar: Seven Havens', 2026, 2)]
+    with patch.object(unbinge, 'tvdb_search_series', return_value=(results, None)):
+        assert unbinge.tvdb_match_folder('Avatar - Seven Havens') == 2

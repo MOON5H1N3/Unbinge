@@ -7,6 +7,8 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+import unicodedata
+from difflib import SequenceMatcher
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -264,7 +266,7 @@ TVDB_SERIES_CACHE_MAX_AGE_HOURS = 12
 # graduates back to the pool, so nothing is lost - they just don't get a slot.
 SPECIALS_SEASON = 0
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 SCHEDULER_JOB_ID = 'daily_drip_check'
 DIGEST_JOB_ID = 'daily_digest'
@@ -1267,10 +1269,106 @@ def _normalize_show_name_for_tvdb_search(folder_name):
     to spaces; the ORIGINAL folder_name is still what's cached, displayed,
     and queued - only the string sent to TVDB's search changes."""
     name = folder_name.replace('.', ' ').replace('_', ' ')
-    name = _RELEASE_JUNK_RE.sub(' ', name)
-    name = re.sub(r'-[A-Za-z0-9]+$', ' ', name)  # trailing release-group tag, e.g. "-GROUP"
+    name, junk_found = _RELEASE_JUNK_RE.subn(' ', name)
+    if junk_found:
+        # trailing release-group tag, e.g. "-GROUP". Only when release junk was
+        # present, or 'Spider-Man' would lose its 'Man'.
+        name = re.sub(r'-[A-Za-z0-9]+$', ' ', name)
     name = re.sub(r'\s+', ' ', name).strip()
     return name or folder_name
+
+
+_YEAR_RE = re.compile(r'[\s(\[]((?:19|20)\d{2})[\s)\]]*$|\(((?:19|20)\d{2})\)')
+_COUNTRY_TAG_RE = re.compile(r'\s*\((?:us|uk|au|ca|nz)\)\s*$', re.IGNORECASE)
+
+
+def _title_key(name):
+    """A title reduced to what actually identifies it: no accents, case,
+    punctuation, '&' vs 'and', leading 'the', or country tag. 'Avatar - Seven
+    Havens' and 'Avatar: Seven Havens' come out identical."""
+    t = unicodedata.normalize('NFKD', name or '')
+    t = ''.join(ch for ch in t if not unicodedata.combining(ch)).lower()
+    t = _COUNTRY_TAG_RE.sub('', t).replace('&', ' and ')
+    t = re.sub(r"['\u2019]", '', t)
+    t = re.sub(r"[^a-z0-9]+", ' ', t).strip()
+    t = re.sub(r'^the ', '', t)
+    # initialisms: 'S W A T' (from 'S.W.A.T.') -> 'swat'
+    t = re.sub(r'\b([a-z0-9])(?: ([a-z0-9]))+\b', lambda m: m.group(0).replace(' ', ''), t)
+    return t
+
+
+def _split_year(name):
+    """('Show Name (2019)') -> ('Show Name', 2019); no year -> (name, None)."""
+    m = _YEAR_RE.search(name or '')
+    if not m:
+        return name, None
+    year = int(m.group(1) or m.group(2))
+    return (name[:m.start()] + name[m.end():]).strip(' -._') or name, year
+
+
+def tvdb_pick_best(name, results, year=None):
+    """Chooses the right TVDB result for a folder/show name instead of
+    trusting whichever came first: title similarity decides, an exact title
+    and a matching year push a candidate up, a conflicting year pushes it
+    down, and TVDB's own order only breaks ties. Returns the result, or None
+    when nothing is close enough to be confident (a wrong poster is worse
+    than no poster)."""
+    want = _title_key(name)
+    if not want or not results:
+        return None
+    best, best_score = None, 0.0
+    for rank, r in enumerate(results):
+        got = _title_key(r.get('name'))
+        if not got:
+            continue
+        score = SequenceMatcher(None, want, got).ratio()
+        if want == got:
+            score += 0.3
+        elif want in got or got in want:
+            score -= 0.05   # 'Avatar' is not 'Avatar: The Last Airbender'
+        r_year = str(r.get('year') or '')[:4]
+        if year and r_year.isdigit():
+            if int(r_year) == year:
+                score += 0.25
+            elif abs(int(r_year) - year) > 1:
+                score -= 0.25
+        score -= rank * 0.01
+        if score > best_score:
+            best, best_score = r, score
+    return best if best is not None and best_score >= 0.7 else None
+
+
+def _plexmatch_tvdb_id(folder_name):
+    """A TvdbId written in the folder's own .plexmatch file (Sonarr and Plex
+    both write one) is the truth, so it beats any search."""
+    for base in (POOL_DIR, ANIMATION_POOL_DIR, VAULT_DIR, PLEX_BASE_DIR):
+        if not base:
+            continue
+        try:
+            with open(os.path.join(base, folder_name, '.plexmatch'), encoding='utf-8', errors='ignore') as fh:
+                for line in fh:
+                    m = re.match(r'\s*tvdbid\s*:\s*(\d+)', line, re.IGNORECASE)
+                    if m:
+                        return int(m.group(1))
+        except OSError:
+            continue
+    return None
+
+
+def tvdb_match_folder(folder_name):
+    """Best TVDB id for a folder name: .plexmatch first, then a search whose
+    results are scored against the cleaned title and year. Returns int|None."""
+    pinned = _plexmatch_tvdb_id(folder_name)
+    if pinned:
+        return pinned
+    cleaned = _normalize_show_name_for_tvdb_search(folder_name)
+    title, year = _split_year(cleaned)
+    for query in dict.fromkeys([title, cleaned]):
+        results, _err = tvdb_search_series(query)
+        hit = tvdb_pick_best(title, results, year)
+        if hit:
+            return hit['tvdb_id']
+    return None
 
 
 def resolve_pool_folder_tvdb_id(conn, folder_name):
@@ -1283,8 +1381,7 @@ def resolve_pool_folder_tvdb_id(conn, folder_name):
     if row and _genre_cache_is_fresh(row['cached_at']):
         return row['tvdb_id']
 
-    results, _err = tvdb_search_series(_normalize_show_name_for_tvdb_search(folder_name))
-    tvdb_id = results[0]['tvdb_id'] if results else None
+    tvdb_id = tvdb_match_folder(folder_name)
     conn.execute(
         f"""INSERT INTO {POOL_TVDB_CACHE_TABLE} (folder_name, tvdb_id, cached_at) VALUES (?, ?, ?)
             ON CONFLICT(folder_name) DO UPDATE SET tvdb_id = excluded.tvdb_id, cached_at = excluded.cached_at""",
@@ -3098,11 +3195,15 @@ def run_migrations(conn):
     if current < 21:
         _migrate_v21_backups_on(conn)
 
+
     if current < 22:
         _migrate_v22_pool_marks(conn)
 
     if current < 23:
         _migrate_v23_up_next(conn)
+
+    if current < 24:
+        _migrate_v24_rematch_pool_tvdb(conn)
 
     conn.execute(
         f"INSERT INTO {SETTINGS_TABLE} (key, value) VALUES ('schema_version', ?) "
@@ -3510,6 +3611,14 @@ def _migrate_v12_clear_poster_cache(conn):
     nothing."""
     conn.execute(f"DELETE FROM {TVDB_GENRE_CACHE_TABLE};")
     log.info("Cleared tvdb_genre_cache so posters get refetched.")
+
+
+def _migrate_v24_rematch_pool_tvdb(conn):
+    """Pool folders used to take TVDB's first search result unchecked. They are
+    matched properly now (title and year scored, .plexmatch trusted), so the
+    old guesses are cleared and re-resolved on next use. Just a cache."""
+    conn.execute(f"DELETE FROM {POOL_TVDB_CACHE_TABLE};")
+    log.info("Cleared pool_tvdb_cache so pool folders get re-matched with the scored matcher.")
 
 
 def _migrate_v13_retry_pool_tvdb_matches(conn):
