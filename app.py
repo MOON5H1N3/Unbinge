@@ -5916,6 +5916,15 @@ def sonarr_set_series_path(show_name, tvdb_id, old_path, new_path):
         return 'error', "Sonarr returned an unexpected response - see logs"
 
 
+def _promoted_tvdb_id(show_id):
+    try:
+        with closing(get_db()) as conn:
+            r = conn.execute(f"SELECT tvdb_id FROM {TABLE_NAME} WHERE id = ?", (show_id,)).fetchone()
+        return r['tvdb_id'] if r else None
+    except Exception:
+        return None
+
+
 def sync_sonarr_path_async(show_id, show_name, tvdb_id, old_path, new_path):
     """Fire-and-forget Sonarr path update for use inside request handlers and
     the drip job, so a slow Sonarr can't stall them. A successful update or a
@@ -5927,7 +5936,7 @@ def sync_sonarr_path_async(show_id, show_name, tvdb_id, old_path, new_path):
     def _run():
         status, detail = sonarr_set_series_path(show_name, tvdb_id, old_path, new_path)
         log.info("Sonarr path sync for '%s': %s - %s", show_name, status, detail)
-        if status in ('updated', 'error'):
+        if status in ('updated', 'error') or (status == 'skipped' and not any(w in detail for w in ('not configured', 'switched off'))):
             try:
                 with closing(get_db()) as conn:
                     log_history(conn, show_id, show_name, 'sonarr' if status == 'updated' else 'failed', detail)
@@ -7391,7 +7400,7 @@ def promote_show_internal(show_name, release_days_str, episodes_per_drop, target
 
     send_notification('promoted', f"➕ '{show_name}' was added to the drip schedule.")
     sync_discord_schedule_message_async()
-    sync_sonarr_path_async(new_id, show_name, None, source_dir, plex_path if sonarr_target_field() == 'plex_path' else vault_path)
+    sync_sonarr_path_async(new_id, show_name, _promoted_tvdb_id(new_id), source_dir, plex_path if sonarr_target_field() == 'plex_path' else vault_path)
     return True, f"{show_name} successfully promoted!", new_id, 200
 
 
