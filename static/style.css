@@ -375,7 +375,7 @@ html, body {
 .ep-list-row.ep-excluded .ep-list-status { color: var(--text-faint); }
 
 /* Two-column show detail layout - episodes/settings on the left, the
-   release schedule, up-next queue and recommendations on the right. */
+   release schedule and the other side panels on the right. */
 .show-detail-layout { display: grid; grid-template-columns: 1fr 340px; gap: 1.1rem; align-items: start; }
 .show-detail-layout .panel { margin-bottom: 1.1rem; }
 @media (max-width: 900px) {

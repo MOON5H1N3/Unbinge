@@ -186,12 +186,6 @@
     <p class="hint" style="margin:10px 0 0;">{{ show.episodes_per_drop }} episode{{ 's' if show.episodes_per_drop != 1 }} per drop &middot; {{ 'daily mode on' if show.release_days_set|length == 7 else 'daily mode off' }}</p>
 </div>
 
-<div class="panel">
-    <h2>{{ icon('history', 14) }}up next</h2>
-    <p class="panel-hint">what follows this show is picked from one list shared by all your shows.</p>
-    <a href="/up-next" class="btn btn-sm">open up next</a>
-</div>
-
 </div>
 </div>
 {% endblock %}

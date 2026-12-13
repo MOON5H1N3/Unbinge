@@ -4406,6 +4406,19 @@ def check_and_advance_queue(trigger_show_id=None):
     return fired
 
 
+def up_next_attention(shows=None):
+    """Shows the dashboard bell should flag: finished, or inside the window
+    where Up Next picks a successor (a week; three weeks when picking is
+    switched off), and still with nothing lined up to follow. With picking on
+    that means the list has nothing that fits, so the fix is on the Up Next
+    page. A show you put on hold is left alone."""
+    window = AUTO_QUEUE_DAYS_AHEAD if get_setting('auto_queue_enabled', '1') == '1' else 21
+    with closing(get_db()) as conn:
+        held = {r['show_id'] for r in conn.execute(
+            f"SELECT show_id FROM {UP_NEXT_SLOTS_TABLE} WHERE state = 'hold'").fetchall()}
+    return [e for e in shows_ending_without_successor(days=window, shows=shows) if e['id'] not in held]
+
+
 def get_queue_for_show(show_id):
     """Every queue entry that will fire when this specific show finishes -
     for display on the series detail page."""
@@ -6620,7 +6633,7 @@ def index():
     return render_template(
         'index.html', shows=shows, current_sort=sort,
         next_up_map=next_up_map, counts=counts, next_run_iso=next_run_iso,
-        last_run=last_run, undoable=undoable, missed_run_notice=missed_run_notice, catch_up=(build_catch_up_plan() if missed_run_notice else None), ending_notice=shows_ending_without_successor(shows=shows),
+        last_run=last_run, undoable=undoable, missed_run_notice=missed_run_notice, catch_up=(build_catch_up_plan() if missed_run_notice else None), ending_notice=up_next_attention(shows=shows),
         all_tags=all_tags,
     )
 

@@ -888,14 +888,14 @@ def test_warns_about_shows_ending_with_nothing_queued(harness, client):
     harness.make_episode(show_dir, 'Ending Show', 1, 1, subdir='Season 01')
     sid = harness.add_show('Ending Show', release_days='0,1,2,3,4,5,6')
     assert [x['name'] for x in unbinge.shows_ending_without_successor()] == ['Ending Show']
-    assert 'nothing queued to follow' in client.get('/').get_data(as_text=True)
+    assert 'up next has nothing to follow' in client.get('/').get_data(as_text=True)
     with closing(unbinge.get_db()) as conn:
         conn.execute(f"""INSERT INTO {unbinge.QUEUE_TABLE}
             (show_name, trigger_type, trigger_show_id, release_days, episodes_per_drop, created_at)
             VALUES ('Next One', 'after_show', ?, '0', 1, ?)""", (sid, unbinge.now_local().isoformat()))
         conn.commit()
     assert unbinge.shows_ending_without_successor() == []
-    assert 'nothing queued to follow' not in client.get('/').get_data(as_text=True)
+    assert 'up next has nothing to follow' not in client.get('/').get_data(as_text=True)
 
 
 def test_seasonal_picks_take_at_most_two_of_five_slots(harness, monkeypatch):
@@ -1758,7 +1758,7 @@ def test_dashboard_notifications_live_in_the_bell(harness, client):
         conn.execute(f"UPDATE {unbinge.TABLE_NAME} SET completed_at = ? WHERE id = ?", (unbinge.now_local().isoformat(), sid))
         conn.commit()
     html = client.get('/').get_data(as_text=True)
-    assert 'id="bellBtn"' in html and 'nothing queued to follow' in html
+    assert 'id="bellBtn"' in html and 'up next has nothing to follow' in html
     assert 'class="banner banner-warning">' not in html.split('bellWrap', 1)[0].split('<main', 1)[-1]
 
 
@@ -1995,3 +1995,31 @@ def test_match_folder_picks_scored_result_not_first(harness):
     results = [_res('Avatar: The Last Airbender', 2005, 1), _res('Avatar: Seven Havens', 2026, 2)]
     with patch.object(unbinge, 'tvdb_search_series', return_value=(results, None)):
         assert unbinge.tvdb_match_folder('Avatar - Seven Havens') == 2
+
+
+def test_bell_only_flags_shows_inside_the_pick_window(harness, monkeypatch):
+    sid = harness.add_show('Far Show')
+    near = {'id': sid, 'name': 'Far Show', 'state': 'finishing', 'ends': '2099-01-01'}
+    seen = []
+    monkeypatch.setattr(unbinge, 'shows_ending_without_successor',
+                        lambda days=21, shows=None: seen.append(days) or [near])
+    unbinge.set_setting('auto_queue_enabled', '1')
+    unbinge.up_next_attention()
+    unbinge.set_setting('auto_queue_enabled', '0')
+    unbinge.up_next_attention()
+    assert seen == [unbinge.AUTO_QUEUE_DAYS_AHEAD, 21]
+
+
+def test_bell_skips_a_show_on_hold(harness, monkeypatch):
+    sid = harness.add_show('Held Show')
+    with closing(unbinge.get_db()) as conn:
+        conn.execute(f"INSERT INTO {unbinge.UP_NEXT_SLOTS_TABLE} (show_id, show_name, state) VALUES (?, 'Held Show', 'hold')", (sid,))
+        conn.commit()
+    monkeypatch.setattr(unbinge, 'shows_ending_without_successor',
+                        lambda days=21, shows=None: [{'id': sid, 'name': 'Held Show', 'state': 'finishing', 'ends': '2099-01-01'}])
+    assert unbinge.up_next_attention() == []
+
+
+def test_show_page_no_longer_carries_an_up_next_panel(harness, client):
+    sid = harness.add_show('Plain Show')
+    assert 'open up next' not in client.get(f'/show/{sid}').get_data(as_text=True)

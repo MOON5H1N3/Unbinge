@@ -106,8 +106,8 @@ function unbingeConfirm({ title = 'Are you sure?', body = '', confirmLabel = 'Co
     });
 }
 
-/* "drip daily" convenience toggle, shared by the promote modal, the edit
- * form, and the queue-a-successor form - all three just pick release
+/* "drip daily" convenience toggle, shared by the promote modal and the edit
+ * form - both just pick release
  * day(s), and "daily" is nothing more than all 7 checked at once. There's
  * no separate backend concept for it: checking this box checks (and locks,
  * so it can't drift out of sync by unchecking one day) every checkbox
