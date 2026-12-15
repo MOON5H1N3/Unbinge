@@ -14,7 +14,7 @@ def mk(root,name,n):
 mk(pool,'Big',24); mk(pool,'Tiny',2)
 os.environ.update(DB_PATH=os.path.join(tmp,'d.db'),POOL_DIR=pool,VAULT_DIR=vault,PLEX_BASE_DIR=plex,CONFIG_DIR=tmp)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-import app
+import app; app.SCAN_CACHE_TTL_SECONDS = 0  # these checks edit files directly between calls
 app.init_db()
 app.send_notification=lambda *a,**k: None
 today=app.today_local()

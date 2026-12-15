@@ -126,6 +126,8 @@ def harness(tmp_path, monkeypatch):
     stubbed out, so the suite is safe to run against a live container.
     """
     h = Harness(tmp_path)
+    unbinge._tvdb_down_until[0] = 0.0
+    unbinge.invalidate_scan_cache()
 
     monkeypatch.setattr(unbinge, 'POOL_DIR', str(h.pool))
     monkeypatch.setattr(unbinge, 'VAULT_DIR', str(h.vault))

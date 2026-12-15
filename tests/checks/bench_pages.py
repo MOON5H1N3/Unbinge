@@ -11,7 +11,7 @@ N=int(os.environ.get('N','30')); EPS=int(os.environ.get('EPS','40'))
 os.makedirs(pool)
 os.environ.update(DB_PATH=os.path.join(tmp,'d.db'),POOL_DIR=pool,VAULT_DIR=vault,PLEX_BASE_DIR=plex,CONFIG_DIR=tmp)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-import app
+import app; app.SCAN_CACHE_TTL_SECONDS = 0  # these checks edit files directly between calls
 app.init_db()
 app.send_notification=lambda *a,**k: None
 app.sync_sonarr_path_async=lambda *a,**k: None

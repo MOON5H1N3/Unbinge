@@ -10,7 +10,7 @@ pool,vault,plex=[os.path.join(tmp,x) for x in('pool','vault','plex')]
 os.makedirs(os.path.join(pool,'Show')); open(os.path.join(pool,'Show','Show.S01E01.mkv'),'w').write('x')
 os.environ.update(DB_PATH=os.path.join(tmp,'d.db'),POOL_DIR=pool,VAULT_DIR=vault,PLEX_BASE_DIR=plex,CONFIG_DIR=tmp)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-import app
+import app; app.SCAN_CACHE_TTL_SECONDS = 0  # these checks edit files directly between calls
 app.init_db()
 app.set_setting('sonarr_target','vault')
 calls=[]

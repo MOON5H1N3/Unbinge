@@ -36,7 +36,7 @@ class H(BaseHTTPRequestHandler):
         self._send(body)
 srv=HTTPServer(('127.0.0.1',0),H); threading.Thread(target=srv.serve_forever,daemon=True).start()
 
-import app
+import app; app.SCAN_CACHE_TTL_SECONDS = 0  # these checks edit files directly between calls
 app.init_db()
 app.set_setting('sonarr_url',f'http://127.0.0.1:{srv.server_port}'); app.set_setting('sonarr_api_key','k')
 app.set_setting('sonarr_path_map','/media/A/TV100=/tv/pool\n/media/vault=/tv/vault')

@@ -2023,3 +2023,73 @@ def test_bell_skips_a_show_on_hold(harness, monkeypatch):
 def test_show_page_no_longer_carries_an_up_next_panel(harness, client):
     sid = harness.add_show('Plain Show')
     assert 'open up next' not in client.get(f'/show/{sid}').get_data(as_text=True)
+
+
+# ---- Speed: remembered folder listings ----
+
+def test_scan_cache_serves_repeat_listings_and_hands_out_copies(harness, monkeypatch):
+    monkeypatch.setattr(unbinge, 'SCAN_CACHE_TTL_SECONDS', 30)
+    unbinge.invalidate_scan_cache()
+    show = harness.vault / 'Cached Show'
+    harness.make_episode(show, 'Cached Show', 1, 1, subdir='Season 01')
+    first = unbinge.scan_episode_files(str(show))
+    first[0]['season'] = 99                      # a caller mutating its copy
+    harness.make_episode(show, 'Cached Show', 1, 2, subdir='Season 01')
+    again = unbinge.scan_episode_files(str(show))
+    assert [(e['season'], e['episode']) for e in again] == [(1, 1)]   # remembered, and unharmed
+    unbinge.invalidate_scan_cache()
+    assert len(unbinge.scan_episode_files(str(show))) == 2
+
+
+def test_any_write_request_drops_the_remembered_listings(harness, client, monkeypatch):
+    monkeypatch.setattr(unbinge, 'SCAN_CACHE_TTL_SECONDS', 30)
+    show = harness.vault / 'Cached Two'
+    harness.make_episode(show, 'Cached Two', 1, 1, subdir='Season 01')
+    unbinge.scan_episode_files(str(show))
+    assert unbinge._scan_cache
+    client.post('/api/unknown-write-endpoint')
+    assert not unbinge._scan_cache
+
+
+def test_drip_job_clears_listings_before_and_after(harness, monkeypatch):
+    monkeypatch.setattr(unbinge, 'SCAN_CACHE_TTL_SECONDS', 30)
+    show = harness.vault / 'Cached Three'
+    harness.make_episode(show, 'Cached Three', 1, 1, subdir='Season 01')
+    unbinge.scan_episode_files(str(show))
+    unbinge.run_drip_job()
+    assert not unbinge._scan_cache
+
+
+def test_pool_listing_and_parallel_counts(harness, monkeypatch):
+    for i in range(12):
+        harness.make_show_in_pool(f'Pool {i}', [(1, 1), (1, 2)])
+    names = unbinge.list_pool_folders()
+    assert len(names) == 12
+    monkeypatch.setattr(unbinge, 'VIDEO_PREFETCH_WORKERS', 4)
+    unbinge._video_count_cache.clear()
+    unbinge.prefetch_video_counts([str(harness.pool / n) for n, _p in names])
+    assert all(unbinge._video_count_cache[str(harness.pool / n)][1] == 2 for n, _p in names)
+
+
+def test_tvdb_outage_is_not_retried_for_a_minute(harness):
+    calls = []
+
+    def down(*a, **k):
+        calls.append(1)
+        raise unbinge.requests.ConnectionError('no route')
+    with patch.object(unbinge.requests, 'get', side_effect=down):
+        for _ in range(5):
+            try:
+                unbinge._tvdb_get('https://api4.thetvdb.com/v4/search')
+            except unbinge.requests.ConnectionError:
+                pass
+    assert len(calls) == 1
+    unbinge._tvdb_down_until[0] = 0.0
+
+
+def test_tvdb_http_errors_do_not_trip_the_breaker(harness):
+    ok = MagicMock()
+    with patch.object(unbinge.requests, 'get', return_value=ok):
+        unbinge._tvdb_get('https://api4.thetvdb.com/v4/search')
+        unbinge._tvdb_get('https://api4.thetvdb.com/v4/search')
+    assert unbinge._tvdb_down_until[0] == 0.0

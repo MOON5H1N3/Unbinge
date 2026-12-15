@@ -10,7 +10,7 @@ tmp=tempfile.mkdtemp()
 os.environ.update(DB_PATH=os.path.join(tmp,'d.db'),POOL_DIR=os.path.join(tmp,'pool'),VAULT_DIR=os.path.join(tmp,'vault'),
                   CONFIG_DIR=tmp)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-import app
+import app; app.SCAN_CACHE_TTL_SECONDS = 0  # these checks edit files directly between calls
 app.init_db()
 print("init ok")
 

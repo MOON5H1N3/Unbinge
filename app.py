@@ -121,6 +121,13 @@ def is_exempt_path(path):
 
 
 @app.before_request
+def _drop_stale_listings():
+    """Anything that can change files drops the remembered folder listings."""
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        invalidate_scan_cache()
+
+
+@app.before_request
 def _ensure_csrf_token():
     """Every session gets a CSRF token as soon as it exists, including
     before login - the login form itself needs a valid token, and
@@ -802,6 +809,28 @@ DISCORD_ACTION_EMOJI = {'drip': '📺', 'cooldown': '⏳', 'graduate': '🎉'}
 TVDB_BASE_URL = 'https://api4.thetvdb.com/v4'
 
 
+# When TVDB can't be reached, every page that wants a poster or genre would
+# wait out the full timeout once per show, over and over. After a connection
+# failure TVDB is left alone for a minute, so those lookups fail at once and
+# the page loads with what is already cached.
+TVDB_BACKOFF_SECONDS = 60
+_tvdb_down_until = [0.0]
+
+
+def _tvdb_call(fn, *args, **kwargs):
+    if time.monotonic() < _tvdb_down_until[0]:
+        raise requests.ConnectionError("TVDB was unreachable a moment ago - not trying again yet")
+    try:
+        return fn(*args, **kwargs)
+    except (requests.ConnectionError, requests.Timeout):
+        _tvdb_down_until[0] = time.monotonic() + TVDB_BACKOFF_SECONDS
+        raise
+
+
+def _tvdb_get(url, **kwargs):
+    return _tvdb_call(requests.get, url, **kwargs)
+
+
 def tvdb_get_token(override_api_key=None, override_pin=None):
     """Logs in to TVDB v4 and returns a bearer token, reusing a cached one
     if it hasn't expired. Tokens are valid ~1 month per TVDB's docs; cached
@@ -843,7 +872,7 @@ def tvdb_get_token(override_api_key=None, override_pin=None):
         payload['pin'] = pin
 
     try:
-        resp = requests.post(f'{TVDB_BASE_URL}/login', json=payload, timeout=15)
+        resp = _tvdb_call(requests.post, f'{TVDB_BASE_URL}/login', json=payload, timeout=15)
         resp.raise_for_status()
         data = resp.json()
         token = data.get('data', {}).get('token') or data.get('token')
@@ -876,7 +905,7 @@ def tvdb_search_series(query):
         return [], err
 
     try:
-        resp = requests.get(
+        resp = _tvdb_get(
             f'{TVDB_BASE_URL}/search',
             params={'query': query, 'type': 'series'},
             headers={'Authorization': f'Bearer {token}'},
@@ -974,7 +1003,7 @@ def tvdb_get_series_details(tvdb_id):
         return None, err
 
     try:
-        resp = requests.get(
+        resp = _tvdb_get(
             f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
             headers={'Authorization': f'Bearer {token}'},
             timeout=15,
@@ -995,7 +1024,7 @@ def tvdb_get_series_details(tvdb_id):
     # commonly useful half of this feature.
     season_counts = {}
     try:
-        ep_resp = requests.get(
+        ep_resp = _tvdb_get(
             f'{TVDB_BASE_URL}/series/{tvdb_id}/episodes/default',
             headers={'Authorization': f'Bearer {token}'},
             timeout=15,
@@ -1099,7 +1128,7 @@ def tvdb_get_series_genres(tvdb_id):
         return [], '', err
 
     try:
-        resp = requests.get(
+        resp = _tvdb_get(
             f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
             headers={'Authorization': f'Bearer {token}'},
             timeout=15,
@@ -1126,7 +1155,7 @@ def tvdb_get_series_profile(tvdb_id):
     if not token:
         return empty, err
     try:
-        resp = requests.get(f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
+        resp = _tvdb_get(f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
                             headers={'Authorization': f'Bearer {token}'}, timeout=15)
         resp.raise_for_status()
         d = resp.json().get('data') or {}
@@ -1158,7 +1187,7 @@ def tvdb_get_series_status(tvdb_id):
     if not token:
         return '', err
     try:
-        resp = requests.get(f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
+        resp = _tvdb_get(f'{TVDB_BASE_URL}/series/{tvdb_id}/extended',
                             headers={'Authorization': f'Bearer {token}'}, timeout=15)
         resp.raise_for_status()
         status = (resp.json().get('data') or {}).get('status') or {}
@@ -1766,7 +1795,8 @@ def list_pool_folders():
         if not os.path.isdir(pool):
             continue
         try:
-            names = [d for d in os.listdir(pool) if os.path.isdir(os.path.join(pool, d))]
+            with os.scandir(pool) as it:
+                names = [d.name for d in it if d.is_dir()]
         except OSError as e:
             log.error("Could not read pool directory %s: %s", pool, e)
             continue
@@ -2946,11 +2976,41 @@ def _sort_shows(shows_list, sort):
 # ---------------------------------------------------------------------------
 # Filesystem helpers
 # ---------------------------------------------------------------------------
+# Walking every show's vault folder is the dominant cost of loading a page -
+# the dashboard, pool, schedule, stats and Up Next all need the same listing,
+# and on a Windows drive mounted into Docker each directory read is slow. The
+# listing is remembered briefly and thrown away whenever Unbinge itself
+# changes anything (any POST/PUT/DELETE, and around each drip run), so the
+# only way to see something stale is a file that Sonarr or you added by hand
+# in the last half minute.
+SCAN_CACHE_TTL_SECONDS = 0 if os.environ.get('UNBINGE_TESTING') == '1' else 30
+_scan_cache = {}
+
+
+def invalidate_scan_cache():
+    _scan_cache.clear()
+
+
 def scan_episode_files(root_dir):
     """Recursively walks root_dir and returns every file whose name matches
     an SxxExx pattern, sorted by (season, episode, relative path).
     Any file sharing an episode's SxxExx tag (subtitles, nfo, etc.) is
-    included automatically so it travels with its video file."""
+    included automatically so it travels with its video file.
+    Results are cached briefly (see SCAN_CACHE_TTL_SECONDS); callers get their
+    own copy of each entry."""
+    if SCAN_CACHE_TTL_SECONDS > 0:
+        hit = _scan_cache.get(root_dir)
+        if hit and time.monotonic() - hit[0] < SCAN_CACHE_TTL_SECONDS:
+            return [dict(e) for e in hit[1]]
+    results = _scan_episode_files_uncached(root_dir)
+    if SCAN_CACHE_TTL_SECONDS > 0:
+        if len(_scan_cache) > 2000:
+            _scan_cache.clear()
+        _scan_cache[root_dir] = (time.monotonic(), [dict(e) for e in results])
+    return results
+
+
+def _scan_episode_files_uncached(root_dir):
     results = []
     if not os.path.isdir(root_dir):
         return results
@@ -3101,6 +3161,25 @@ def count_files(root_dir):
 # remembered for a minute.
 VIDEO_COUNT_TTL_SECONDS = 60
 _video_count_cache = {}
+
+
+VIDEO_PREFETCH_WORKERS = 1 if os.environ.get('UNBINGE_TESTING') == '1' else 8
+
+
+def prefetch_video_counts(paths):
+    """Counts the folders that are not remembered yet, several at once. The
+    pool page needs one count per folder, and each is a wait on the disk, so
+    doing them side by side turns hundreds of waits into a few dozen."""
+    now = time.monotonic()
+    todo = []
+    for p in paths:
+        hit = _video_count_cache.get(p)
+        if not hit or now - hit[0] >= VIDEO_COUNT_TTL_SECONDS:
+            todo.append(p)
+    if len(todo) < 8 or VIDEO_PREFETCH_WORKERS < 2:
+        return
+    with ThreadPoolExecutor(max_workers=VIDEO_PREFETCH_WORKERS) as ex:
+        list(ex.map(count_video_files, todo))
 
 
 def count_video_files(root_dir):
@@ -5342,6 +5421,13 @@ def graduate_ended_cooldown_shows(conn, dry_run=False):
 
 
 def run_drip_job(force_show_id=None, skip_cooldown=False):
+    try:
+        return _run_drip_job(force_show_id, skip_cooldown)
+    finally:
+        invalidate_scan_cache()
+
+
+def _run_drip_job(force_show_id=None, skip_cooldown=False):
     """Scheduled entry point. Processes every show whose release_days
     includes today and that hasn't already been processed today - unless
     force_show_id is given, in which case that one show is processed
@@ -5394,6 +5480,7 @@ def run_drip_job(force_show_id=None, skip_cooldown=False):
     # Preview already promises to be accurate about.
     dry_run = get_setting('dry_run', '0') == '1'
 
+    invalidate_scan_cache()
     outcome = {'ran': [], 'skipped': [], 'errors': [], 'not_found': False}
 
     conn = get_db()
@@ -6973,6 +7060,7 @@ def pool_page():
         # is cached after the first call but costs a network round-trip on
         # a cold cache, so (like the genre recommendations above) that's
         # capped per request rather than run against the whole pool at once.
+        prefetch_video_counts([os.path.join(pool, name) for name, pool in names])
         scanned = 0
         with closing(get_db()) as conn:
             marks = get_pool_marks(conn)
